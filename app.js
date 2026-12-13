@@ -235,8 +235,31 @@ async function registerAccount(workDir) {
   return { profile, account };
 }
 
-function toWireproxyConfig(profile) {
+// WARP WireGuard ingress is 162.159.193.0/24, UDP 2408 with fallbacks
+// 500/1701/4500. Some hosts filter specific UDP ports, so rotate endpoints
+// within one account before giving up on it.
+function endpointCandidates() {
+  const list = ['engage.cloudflareclient.com:2408'];
+  const ports = [2408, 500, 1701, 4500];
+  const ips = [];
+  for (let i = 1; i <= 10; i++) ips.push(`162.159.193.${i}`);
+  // shuffle IPs, then pair each port round with a different IP
+  for (let i = ips.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [ips[i], ips[j]] = [ips[j], ips[i]];
+  }
+  ports.forEach((port, idx) => {
+    list.push(`${ips[idx % ips.length]}:${port}`);
+    list.push(`${ips[(idx + 4) % ips.length]}:${port}`);
+  });
+  return list;
+}
+
+function toWireproxyConfig(profile, endpoint) {
   let conf = profile.trim() + '\n';
+  if (endpoint) {
+    conf = conf.replace(/^Endpoint\s*=.*$/m, `Endpoint = ${endpoint}`);
+  }
   if (!/PersistentKeepalive/i.test(conf)) {
     conf = conf.replace(/(\[Peer\][\s\S]*?)(\n\[|$)/, (m, peer, tail) =>
       peer.trimEnd() + '\nPersistentKeepalive = 25\n' + (tail === '\n[' ? '\n[' : '')
@@ -246,9 +269,9 @@ function toWireproxyConfig(profile) {
   return conf;
 }
 
-function startWireproxy(workDir, profile) {
+function startWireproxy(workDir, profile, endpoint) {
   const confPath = path.join(workDir, 'wireproxy.conf');
-  fs.writeFileSync(confPath, toWireproxyConfig(profile));
+  fs.writeFileSync(confPath, toWireproxyConfig(profile, endpoint));
   const proc = spawn('wireproxy', ['-c', confPath], { stdio: ['ignore', 'pipe', 'pipe'] });
   proc.stdout.on('data', (d) => process.stdout.write(`[wireproxy] ${d}`));
   proc.stderr.on('data', (d) => process.stderr.write(`[wireproxy] ${d}`));
@@ -283,8 +306,28 @@ async function drawOnce() {
   currentWorkDir = workDir;
   try {
     const { profile, account } = await registerAccount(workDir);
-    startWireproxy(workDir, profile);
-    const { exitIp, traceLoc, warp } = await waitForExit();
+    // Try endpoints within this account; registration is the rate-limited
+    // step, endpoint rotation is cheap.
+    let exitInfo = null;
+    let usedEndpoint = null;
+    let lastErr = null;
+    for (const endpoint of endpointCandidates()) {
+      startWireproxy(workDir, profile, endpoint);
+      try {
+        exitInfo = await waitForExit(12000);
+        usedEndpoint = endpoint;
+        break;
+      } catch (e) {
+        lastErr = e;
+        log(`endpoint ${endpoint} failed: ${e.message}`);
+        stopWireproxy();
+        await sleep(500);
+      }
+    }
+    if (!exitInfo) {
+      throw new Error(`all endpoints failed (last: ${lastErr && lastErr.message})`);
+    }
+    const { exitIp, traceLoc, warp } = exitInfo;
     const label = lookupLabel(exitIp);
     const cc = label ? label.cc : traceLoc;
     const city = label ? label.city : '';
@@ -297,19 +340,20 @@ async function drawOnce() {
       city,
       traceLoc,
       warp,
+      endpoint: usedEndpoint,
     };
     state.lastResults.push(rec);
     if (state.lastResults.length > 50) state.lastResults.shift();
     state.currentExit = rec;
-    log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} warp=${warp}`);
+    log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} warp=${warp} via ${usedEndpoint}`);
     if (cc && RARE.has(cc)) {
       state.phase = 'hit';
       state.hit = { ...rec, accountToml: account, profileConf: profile };
-      log('★★★ HIT ★★★', JSON.stringify({ exitIp, cc, city }));
+      log('★★★ HIT ★★★', JSON.stringify({ exitIp, cc, city, endpoint: usedEndpoint }));
       log('--- winning wgcf-account.toml ---\n' + account);
       log('--- winning wgcf-profile.conf ---\n' + profile);
       log('--- end winning config (save this; container FS is ephemeral) ---');
-      superviseHit(workDir, profile);
+      superviseHit(workDir, profile, usedEndpoint);
       return true;
     }
     stopWireproxy();
@@ -325,7 +369,7 @@ async function drawOnce() {
   }
 }
 
-function superviseHit(workDir, profile) {
+function superviseHit(workDir, profile, endpoint) {
   // Keep the winning tunnel up; restart wireproxy if it dies, and watch
   // for exit drift every 5 minutes.
   const proc = wireproxyProc;
@@ -334,7 +378,10 @@ function superviseHit(workDir, profile) {
       if (state.phase !== 'hit') return;
       log(`wireproxy exited (code ${code}) after hit; restarting with winning config`);
       setTimeout(() => {
-        if (state.phase === 'hit') superviseHit(workDir, profile), startWireproxy(workDir, profile);
+        if (state.phase === 'hit') {
+          startWireproxy(workDir, profile, endpoint);
+          superviseHit(workDir, profile, endpoint);
+        }
       }, 3000);
     });
   }
