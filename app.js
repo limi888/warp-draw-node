@@ -208,7 +208,7 @@ async function checkExit(socksPort, timeoutMs = 12000) {
     if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim();
   }
   if (!kv.ip) throw new Error('trace missing ip');
-  return { exitIp: kv.ip, traceLoc: (kv.loc || '').toUpperCase(), warp: kv.warp || '' };
+  return { exitIp: kv.ip, traceLoc: (kv.loc || '').toUpperCase(), warp: kv.warp || '', colo: (kv.colo || '').toUpperCase() };
 }
 
 async function waitForExit(socksPort, timeoutMs = 20000) {
@@ -245,25 +245,30 @@ async function registerAccount(workDir) {
   return { profile, account };
 }
 
-// WARP WireGuard ingress: engage.cloudflareclient.com / 162.159.193.0/24,
-// UDP 2408 with fallbacks 500/1701/4500. Hostname endpoints are tried
-// first (proven to work); bare IPs after. Rotation stays within one
-// account because registration is the rate-limited step.
+// WARP WireGuard ingress ranges: engage.cloudflareclient.com resolves
+// into 162.159.193.0/24; other published ingress ranges include
+// 162.159.192.0/24, 162.159.195.0/24 and 188.114.96.0/22. Not every
+// range is announced from every colo, so handshaking to a different
+// range can land in a different Cloudflare colo and egress pool.
+// Each draw shuffles the "doors" so the first attempt varies by range;
+// engage hostname ports remain as proven fallbacks. Rotation stays
+// within one account because registration is the rate-limited step.
 function endpointCandidates() {
-  const list = [
-    'engage.cloudflareclient.com:2408',
+  const doors = ['engage.cloudflareclient.com:2408'];
+  const ranges = ['162.159.192', '162.159.193', '162.159.195',
+    '188.114.96', '188.114.97', '188.114.98', '188.114.99'];
+  for (const r of ranges) {
+    doors.push(`${r}.${1 + Math.floor(Math.random() * 20)}:2408`);
+  }
+  for (let i = doors.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [doors[i], doors[j]] = [doors[j], doors[i]];
+  }
+  return doors.concat([
     'engage.cloudflareclient.com:500',
     'engage.cloudflareclient.com:1701',
     'engage.cloudflareclient.com:4500',
-  ];
-  const ips = [];
-  for (let i = 1; i <= 8; i++) ips.push(`162.159.193.${i}`);
-  for (let i = ips.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [ips[i], ips[j]] = [ips[j], ips[i]];
-  }
-  for (const ip of ips.slice(0, 4)) list.push(`${ip}:2408`);
-  return list;
+  ]);
 }
 
 function toWireproxyConfig(profile, endpoint, socksPort) {
@@ -399,7 +404,7 @@ async function drawOnce(baseDir) {
     log(state.lastError);
     return 'endpoints-failed';
   }
-  const { exitIp, traceLoc, warp } = exitInfo;
+  const { exitIp, traceLoc, warp, colo } = exitInfo;
   const label = lookupLabel(exitIp);
   const cc = label ? label.cc : traceLoc;
   const city = label ? label.city : '';
@@ -411,13 +416,14 @@ async function drawOnce(baseDir) {
     cc,
     city,
     traceLoc,
+    colo: colo || '',
     warp,
     endpoint: usedEndpoint,
   };
   state.lastResults.push(rec);
   if (state.lastResults.length > 50) state.lastResults.shift();
   state.currentExit = rec;
-  log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} warp=${warp} via ${usedEndpoint}`);
+  log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} colo=${colo || '?'} warp=${warp} via ${usedEndpoint}`);
   const isHit = !!(cc && RARE.has(cc));
   // Promoting replaces the main tunnel and drops live client connections,
   // so only do it on a hit or when the main tunnel is down.
