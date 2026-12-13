@@ -303,6 +303,8 @@ async function promoteToMain(workDir, profile, endpoint) {
   killProc(mainProc);
   await sleep(300);
   mainProc = spawnWireproxy(workDir, profile, endpoint, MAIN_SOCKS_PORT);
+  const proc = mainProc;
+  proc.on('exit', () => { if (mainProc === proc) mainProc = null; });
   // Best-effort verify; the test instance just proved this config works.
   try {
     const info = await waitForExit(MAIN_SOCKS_PORT, 15000);
@@ -411,8 +413,13 @@ async function drawOnce(baseDir) {
   if (state.lastResults.length > 50) state.lastResults.shift();
   state.currentExit = rec;
   log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} warp=${warp} via ${usedEndpoint}`);
-  await promoteToMain(workDir, profile, usedEndpoint);
-  if (cc && RARE.has(cc)) {
+  const isHit = !!(cc && RARE.has(cc));
+  // Promoting replaces the main tunnel and drops live client connections,
+  // so only do it on a hit or when the main tunnel is down.
+  if (isHit || !mainProc || mainProc.killed || mainProc.exitCode !== null) {
+    await promoteToMain(workDir, profile, usedEndpoint);
+  }
+  if (isHit) {
     state.phase = 'hit';
     state.hit = { ...rec, accountToml: account, profileConf: profile };
     log('★★★ HIT ★★★', JSON.stringify({ exitIp, cc, city, endpoint: usedEndpoint }));
@@ -453,11 +460,23 @@ function uuidToBytes(uuid) {
 const UUID_BYTES = uuidToBytes(UUID);
 
 async function handleVless(ws, firstChunk) {
+  // Queue every incoming message from the start: the client sends its
+  // first payload (e.g. TLS ClientHello) right after the header, while we
+  // are still connecting upstream; unlistened WS messages would be lost.
+  const queue = [firstChunk];
+  let waiter = null;
+  let socket = null;
+  ws.on('message', (data) => {
+    const chunk = Buffer.from(data);
+    if (socket && !socket.destroyed) socket.write(chunk);
+    else if (waiter) { const w = waiter; waiter = null; w(chunk); }
+    else queue.push(chunk);
+  });
   // VLESS header: ver(1) uuid(16) addonLen(1) addon cmd(1) port(2) atyp(1) addr
-  let buf = firstChunk;
+  let buf = queue.shift();
   const needMore = () => new Promise((resolve) => {
-    const onMsg = (data) => { ws.off('message', onMsg); resolve(Buffer.from(data)); };
-    ws.on('message', onMsg);
+    if (queue.length) resolve(queue.shift());
+    else waiter = resolve;
   });
   while (buf.length < 18) buf = Buffer.concat([buf, await needMore()]);
   if (buf[0] !== 0) throw new Error('bad vless version');
@@ -488,14 +507,14 @@ async function handleVless(ws, firstChunk) {
   }
   const payload = buf.subarray(off);
 
-  const { socket, rest } = await socks5Connect(MAIN_SOCKS_PORT, host, port, 15000);
+  const conn = await socks5Connect(MAIN_SOCKS_PORT, host, port, 15000);
+  socket = conn.socket;
+  const rest = conn.rest;
   ws.send(Buffer.from([0, 0])); // VLESS response header
   if (rest && rest.length) ws.send(rest);
   if (payload.length) socket.write(payload);
-
-  ws.on('message', (data) => {
-    if (!socket.destroyed) socket.write(Buffer.from(data));
-  });
+  // Flush anything queued while connecting.
+  while (queue.length) socket.write(queue.shift());
   socket.on('data', (data) => {
     if (ws.readyState === WebSocket.OPEN) ws.send(data);
   });
