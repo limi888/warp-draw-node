@@ -69,9 +69,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------------------------------------------------------- geo feed
 // Feed rows look like: 104.28.20.0/32,CN,CN-44,Shenzhen,
-// We index exact IPs and /24 prefixes.
+// and IPv6 rows like: 2a09:bac1:1980::/64,CN,,Hangzhou,
+// Most CN-labelled exits are IPv6 /64s, so index those too.
 const geoExact = new Map();
 const geo24 = new Map();
+const geo6_64 = new Map(); // top-64-bits hex -> {cc, city}
+const geo6Other = []; // {net: BigInt masked, bits, cc, city}, longest first
+
+function ip6ToBigInt(ip) {
+  let [head, tail] = ip.split('::');
+  const headParts = head ? head.split(':').filter(Boolean) : [];
+  const tailParts = tail ? tail.split(':').filter(Boolean) : [];
+  const missing = 8 - headParts.length - tailParts.length;
+  const parts = headParts.concat(Array(Math.max(missing, 0)).fill('0'), tailParts);
+  let n = 0n;
+  for (const p of parts.slice(0, 8)) n = (n << 16n) | BigInt(parseInt(p || '0', 16));
+  return n;
+}
 
 async function loadGeoFeed() {
   const res = await fetch(GEO_FEED_URL);
@@ -85,17 +99,37 @@ async function loadGeoFeed() {
     const city = (parts[3] || '').trim();
     if (!cidr || !cc) continue;
     const [ip, bits] = cidr.split('/');
-    if (bits === '32' || bits === undefined) geoExact.set(ip, { cc, city });
+    if (ip.includes(':')) {
+      const b = parseInt(bits || '128', 10);
+      const addr = ip6ToBigInt(ip);
+      if (b === 64) geo6_64.set((addr >> 64n).toString(16), { cc, city });
+      else {
+        const shift = BigInt(128 - b);
+        geo6Other.push({ net: (addr >> shift) << shift, bits: b, cc, city });
+      }
+    } else if (bits === '32' || bits === undefined) geoExact.set(ip, { cc, city });
     else if (bits === '24') geo24.set(ip.split('.').slice(0, 3).join('.'), { cc, city });
   }
-  state.geoEntries = geoExact.size + geo24.size;
-  log(`geo feed loaded: ${geoExact.size} exact, ${geo24.size} /24 entries`);
+  geo6Other.sort((a, b) => b.bits - a.bits);
+  state.geoEntries = geoExact.size + geo24.size + geo6_64.size + geo6Other.length;
+  log(`geo feed loaded: ${geoExact.size} exact, ${geo24.size} /24, ${geo6_64.size} v6/64, ${geo6Other.length} v6 other entries`);
 }
 
 function lookupLabel(ip) {
   if (geoExact.has(ip)) return geoExact.get(ip);
   const p24 = ip.split('.').slice(0, 3).join('.');
   return geo24.get(p24) || null;
+}
+
+function lookupLabel6(ip) {
+  const addr = ip6ToBigInt(ip);
+  const hit64 = geo6_64.get((addr >> 64n).toString(16));
+  if (hit64) return hit64;
+  for (const e of geo6Other) {
+    const shift = BigInt(128 - e.bits);
+    if (((addr >> shift) << shift) === e.net) return { cc: e.cc, city: e.city };
+  }
+  return null;
 }
 
 // ------------------------------------------------------------ socks5 client
@@ -126,12 +160,25 @@ function socks5Connect(socksPort, dstHost, dstPort, timeoutMs = 10000) {
         }
         buf = buf.subarray(2);
         stage = 1;
-        const hostBuf = Buffer.from(dstHost, 'utf8');
-        const req = Buffer.concat([
-          Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
-          hostBuf,
-          Buffer.from([(dstPort >> 8) & 0xff, dstPort & 0xff]),
-        ]);
+        let req;
+        if (dstHost.includes(':')) {
+          // IPv6 literal: atyp 0x04 + 16 bytes
+          const addr = ip6ToBigInt(dstHost);
+          const ipBuf = Buffer.alloc(16);
+          for (let i = 15; i >= 0; i--) ipBuf[i] = Number((addr >> BigInt((15 - i) * 8)) & 0xffn);
+          req = Buffer.concat([
+            Buffer.from([0x05, 0x01, 0x00, 0x04]),
+            ipBuf,
+            Buffer.from([(dstPort >> 8) & 0xff, dstPort & 0xff]),
+          ]);
+        } else {
+          const hostBuf = Buffer.from(dstHost, 'utf8');
+          req = Buffer.concat([
+            Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
+            hostBuf,
+            Buffer.from([(dstPort >> 8) & 0xff, dstPort & 0xff]),
+          ]);
+        }
         sock.write(req);
       } else if (stage === 1) {
         if (buf.length < 4) return;
@@ -164,13 +211,14 @@ function socks5Connect(socksPort, dstHost, dstPort, timeoutMs = 10000) {
 }
 
 // HTTPS GET through the tunnel SOCKS5. Returns body text.
-async function httpsGetViaSocks(socksPort, host, reqPath, timeoutMs = 12000) {
+async function httpsGetViaSocks(socksPort, host, reqPath, timeoutMs = 12000, sniHost) {
   const tls = require('tls');
   const { socket, rest } = await socks5Connect(socksPort, host, 443, timeoutMs);
+  const name = sniHost || host;
   return new Promise((resolve, reject) => {
-    const tlsSock = tls.connect({ socket, servername: host }, () => {
+    const tlsSock = tls.connect({ socket, servername: name }, () => {
       tlsSock.write(
-        `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: warp-draw\r\nConnection: close\r\n\r\n`
+        `GET ${reqPath} HTTP/1.1\r\nHost: ${name}\r\nUser-Agent: warp-draw\r\nConnection: close\r\n\r\n`
       );
     });
     const timer = setTimeout(() => {
@@ -209,6 +257,27 @@ async function checkExit(socksPort, timeoutMs = 12000) {
   }
   if (!kv.ip) throw new Error('trace missing ip');
   return { exitIp: kv.ip, traceLoc: (kv.loc || '').toUpperCase(), warp: kv.warp || '', colo: (kv.colo || '').toUpperCase() };
+}
+
+// IPv6 exit check: trace via Cloudflare DNS IPv6 literal so the
+// reported exit is the tunnel's IPv6 address. Most CN-labelled exits
+// in the geofeed are IPv6 /64s, and the IPv6 exit changes per account
+// while the IPv4 exit is pool-pinned. Returns null on any failure.
+async function checkExit6(socksPort, timeoutMs = 8000) {
+  try {
+    const body = await httpsGetViaSocks(
+      socksPort, '2606:4700:4700::1111', '/cdn-cgi/trace', timeoutMs, 'one.one.one.one'
+    );
+    const kv = {};
+    for (const line of body.split('\n')) {
+      const i = line.indexOf('=');
+      if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    }
+    if (!kv.ip || !kv.ip.includes(':')) return null;
+    return { exitIp6: kv.ip, traceLoc6: (kv.loc || '').toUpperCase() };
+  } catch (_) {
+    return null;
+  }
 }
 
 async function waitForExit(socksPort, timeoutMs = 20000) {
@@ -397,6 +466,8 @@ async function drawOnce(baseDir) {
       log(`endpoint ${endpoint} failed: ${e.message}`);
     }
   }
+  let exit6Info = null;
+  if (exitInfo) exit6Info = await checkExit6(TEST_SOCKS_PORT);
   killProc(testProc);
   testProc = null;
   if (!exitInfo) {
@@ -408,6 +479,10 @@ async function drawOnce(baseDir) {
   const label = lookupLabel(exitIp);
   const cc = label ? label.cc : traceLoc;
   const city = label ? label.city : '';
+  const exitIp6 = exit6Info ? exit6Info.exitIp6 : '';
+  const label6 = exitIp6 ? lookupLabel6(exitIp6) : null;
+  const cc6 = label6 ? label6.cc : (exit6Info ? exit6Info.traceLoc6 : '');
+  const city6 = label6 ? label6.city : '';
   state.draws += 1;
   const rec = {
     time: new Date().toISOString(),
@@ -419,12 +494,15 @@ async function drawOnce(baseDir) {
     colo: colo || '',
     warp,
     endpoint: usedEndpoint,
+    exitIp6,
+    cc6,
+    city6,
   };
   state.lastResults.push(rec);
   if (state.lastResults.length > 50) state.lastResults.shift();
   state.currentExit = rec;
-  log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} colo=${colo || '?'} warp=${warp} via ${usedEndpoint}`);
-  const isHit = !!(cc && RARE.has(cc));
+  log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} colo=${colo || '?'} warp=${warp} via ${usedEndpoint} | v6 ${exitIp6 || '-'} label=${cc6 || '?'} ${city6}`);
+  const isHit = !!((cc && RARE.has(cc)) || (cc6 && RARE.has(cc6)));
   // Promoting replaces the main tunnel and drops live client connections,
   // so only do it on a hit or when the main tunnel is down.
   if (isHit || !mainProc || mainProc.killed || mainProc.exitCode !== null) {
