@@ -59,6 +59,7 @@ const state = {
   currentExit: null,
   hit: null,
   lastError: null,
+  lastError6: null,
   geoEntries: 0,
 };
 
@@ -264,6 +265,16 @@ async function checkExit(socksPort, timeoutMs = 12000) {
 // in the geofeed are IPv6 /64s, and the IPv6 exit changes per account
 // while the IPv4 exit is pool-pinned. Returns null on any failure.
 async function checkExit6(socksPort, timeoutMs = 8000) {
+  // AAAA-only hostname first (domain atyp, wireproxy resolves to IPv6),
+  // then Cloudflare trace via IPv6 literal.
+  try {
+    const body = await httpsGetViaSocks(socksPort, 'ipv6.icanhazip.com', '/', timeoutMs);
+    const ip = body.trim().split('\n')[0].trim();
+    if (ip.includes(':')) return { exitIp6: ip, traceLoc6: '' };
+    state.lastError6 = `icanhazip returned non-v6: ${ip.slice(0, 40)}`;
+  } catch (e) {
+    state.lastError6 = `icanhazip: ${e.message}`;
+  }
   try {
     const body = await httpsGetViaSocks(
       socksPort, '2606:4700:4700::1111', '/cdn-cgi/trace', timeoutMs, 'one.one.one.one'
@@ -273,11 +284,14 @@ async function checkExit6(socksPort, timeoutMs = 8000) {
       const i = line.indexOf('=');
       if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim();
     }
-    if (!kv.ip || !kv.ip.includes(':')) return null;
-    return { exitIp6: kv.ip, traceLoc6: (kv.loc || '').toUpperCase() };
-  } catch (_) {
-    return null;
+    if (kv.ip && kv.ip.includes(':')) {
+      return { exitIp6: kv.ip, traceLoc6: (kv.loc || '').toUpperCase() };
+    }
+    state.lastError6 += ` | trace ip=${kv.ip || 'none'}`;
+  } catch (e) {
+    state.lastError6 += ` | trace: ${e.message}`;
   }
+  return null;
 }
 
 async function waitForExit(socksPort, timeoutMs = 20000) {
