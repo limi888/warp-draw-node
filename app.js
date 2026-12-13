@@ -352,8 +352,15 @@ function superviseHit(workDir, profile, endpoint) {
 }
 
 // -------------------------------------------------------------- draw loop
-async function drawOnce(workDir) {
+let drawSeq = 0;
+
+async function drawOnce(baseDir) {
   state.phase = 'drawing';
+  // Fresh directory per draw: wgcf register refuses to overwrite an
+  // existing account file in the same directory.
+  drawSeq += 1;
+  const workDir = path.join(baseDir, `draw-${drawSeq}`);
+  fs.mkdirSync(workDir, { recursive: true });
   let profile, account;
   try {
     ({ profile, account } = await registerAccount(workDir));
