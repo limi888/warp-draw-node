@@ -507,18 +507,38 @@ async function handleVless(ws, firstChunk) {
   }
   const payload = buf.subarray(off);
 
-  const conn = await socks5Connect(MAIN_SOCKS_PORT, host, port, 15000);
+  // Resolve domains to IPv4 first: wireproxy may prefer AAAA and the
+  // tunnel's IPv6 return path can blackhole, which looks like "connected
+  // but pages never load". Fall back to the domain if resolution fails.
+  let dialHost = host;
+  if (atyp === 2) {
+    try {
+      const addrs = await require('dns').promises.resolve4(host);
+      if (addrs && addrs.length) dialHost = addrs[0];
+    } catch (_) {}
+  }
+  const conn = await socks5Connect(MAIN_SOCKS_PORT, dialHost, port, 15000);
   socket = conn.socket;
   const rest = conn.rest;
+  let upBytes = 0;
+  let downBytes = 0;
   ws.send(Buffer.from([0, 0])); // VLESS response header
-  if (rest && rest.length) ws.send(rest);
-  if (payload.length) socket.write(payload);
+  if (rest && rest.length) { downBytes += rest.length; ws.send(rest); }
+  if (payload.length) { upBytes += payload.length; socket.write(payload); }
   // Flush anything queued while connecting.
-  while (queue.length) socket.write(queue.shift());
+  while (queue.length) { const q = queue.shift(); upBytes += q.length; socket.write(q); }
+  const origWrite = socket.write.bind(socket);
+  socket.write = (chunk, ...args) => { upBytes += chunk.length; return origWrite(chunk, ...args); };
   socket.on('data', (data) => {
+    downBytes += data.length;
     if (ws.readyState === WebSocket.OPEN) ws.send(data);
   });
+  let logged = false;
   const cleanup = () => {
+    if (!logged) {
+      logged = true;
+      log(`vless ${host}:${port} via ${dialHost} up=${upBytes} down=${downBytes}`);
+    }
     try { socket.destroy(); } catch (_) {}
     try { ws.close(); } catch (_) {}
   };
