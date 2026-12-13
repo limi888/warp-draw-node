@@ -269,6 +269,11 @@ function endpointCandidates() {
 function toWireproxyConfig(profile, endpoint, socksPort) {
   let conf = profile.trim() + '\n';
   if (endpoint) conf = conf.replace(/^Endpoint\s*=.*$/m, `Endpoint = ${endpoint}`);
+  // Lower MTU: with the default 1280, small packets (handshakes, trace
+  // checks) pass but larger TLS flights stall on this UDP path, which
+  // looks like "connected but pages never load".
+  if (/^MTU\s*=/m.test(conf)) conf = conf.replace(/^MTU\s*=.*$/m, 'MTU = 1200');
+  else conf = conf.replace(/\[Interface\]/, '[Interface]\nMTU = 1200');
   if (!/PersistentKeepalive/i.test(conf)) {
     conf = conf.replace(/(\[Peer\][\s\S]*?)(\n\[|$)/, (m, peer, tail) =>
       peer.trimEnd() + '\nPersistentKeepalive = 25\n' + (tail === '\n[' ? '\n[' : '')
