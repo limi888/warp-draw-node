@@ -1,40 +1,40 @@
-// WARP draw station + VLESS node, for a single container (e.g. Railway Singapore).
+// WARP draw station + VLESS-over-WebSocket node.
 //
-// What it does:
-//   - Repeatedly registers a fresh free Cloudflare WARP account (wgcf),
-//     brings it up in userspace (wireproxy, no TUN/root needed), checks the
-//     exit IP's label in Cloudflare's warp-egress geofeed, and keeps drawing
-//     until a rare-country exit (default list includes CN) is hit.
-//   - On a hit it stops drawing, keeps that tunnel up, prints the winning
-//     account config to the log (container filesystems are ephemeral), and
-//     serves a VLESS-over-WebSocket node whose outbound goes through the
-//     winning WARP tunnel.
-//   - GET /        -> "ok"
-//   - GET /sub     -> base64 subscription with one node (token-gated if set)
-//   - GET /status  -> JSON draw state (token required)
+// Draw loop: register a fresh free WARP account (wgcf), bring up a userspace
+// WireGuard tunnel (wireproxy) as a local SOCKS5 proxy, check the exit IP's
+// country label against Cloudflare's published warp-egress geofeed, and
+// repeat until a rare-country exit (default list includes CN) is drawn.
+// On a hit, drawing stops and the winning tunnel is kept up.
 //
-// Env vars:
-//   PORT              listen port (platform-injected; default 8080)
-//   UUID              VLESS user UUID (required; keep secret)
-//   SUB_TOKEN         token for /sub and /status (required for /status)
-//   REMARK            node remark in subscription (default 新加坡机房)
-//   DRAW_INTERVAL_MS  pause between draws (default 8000)
-//   RARE              comma-separated country codes that count as a hit
-//   AUTO_REDRAW       "1" to resume drawing if a hit exit drifts away
+// The latest successful draw (hit or not) is promoted to the main SOCKS5
+// port, so the VLESS node stays usable with the current exit while the
+// lottery continues on a separate test port.
+//
+// HTTP:  GET /        -> "ok"
+//        GET /sub     -> base64 subscription with one VLESS link
+//        GET /status  -> JSON draw state (requires SUB_TOKEN if set)
+// WS:    /ws         -> VLESS; outbound always via wireproxy SOCKS5
+//                       (fails closed if the tunnel is down)
+//
+// Env: PORT (default 8080), UUID, SUB_TOKEN, REMARK (default 新加坡机房),
+//      DRAW_INTERVAL_MS (default 60000), RARE (comma list), AUTO_REDRAW=1
+
+'use strict';
+
 const http = require('http');
 const net = require('net');
-const tls = require('tls');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, execFile } = require('child_process');
-const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
+const { execFile, spawn } = require('child_process');
+const WebSocket = require('ws');
 
-const PORT = process.env.PORT || 8080;
-const UUID = (process.env.UUID || '').trim();
-const SUB_TOKEN = (process.env.SUB_TOKEN || '').trim();
+const PORT = parseInt(process.env.PORT || '8080', 10);
+const UUID = (process.env.UUID || crypto.randomUUID()).toLowerCase();
+const SUB_TOKEN = process.env.SUB_TOKEN || '';
 const REMARK = process.env.REMARK || '新加坡机房';
-const DRAW_INTERVAL_MS = parseInt(process.env.DRAW_INTERVAL_MS || '8000', 10);
+const DRAW_INTERVAL_MS = parseInt(process.env.DRAW_INTERVAL_MS || '60000', 10);
 const AUTO_REDRAW = process.env.AUTO_REDRAW === '1';
 const RARE = new Set(
   (process.env.RARE ||
@@ -43,17 +43,21 @@ const RARE = new Set(
     .map((s) => s.trim().toUpperCase())
     .filter(Boolean)
 );
+
 const SOCKS_HOST = '127.0.0.1';
-const SOCKS_PORT = 40000;
-const GEO_URL = 'https://api.cloudflare.com/warp-egress-ip-ranges.csv';
+const MAIN_SOCKS_PORT = 40000; // VLESS outbound; latest good draw lives here
+const TEST_SOCKS_PORT = 40001; // drawing tests happen here
+const GEO_FEED_URL = 'https://api.cloudflare.com/warp-egress-ip-ranges.csv';
+const WGCF_BIN = process.env.WGCF_BIN || 'wgcf';
+const WIREPROXY_BIN = process.env.WIREPROXY_BIN || 'wireproxy';
 
 const state = {
   startedAt: new Date().toISOString(),
-  phase: 'starting', // starting | drawing | hit | backoff
+  phase: 'starting', // starting | drawing | backoff | hit
   draws: 0,
-  lastResults: [], // {time, exitIp, cc, city, traceLoc}
+  lastResults: [],
   currentExit: null,
-  hit: null, // {time, exitIp, cc, city, accountToml, profileConf}
+  hit: null,
   lastError: null,
   geoEntries: 0,
 };
@@ -63,454 +67,482 @@ function log(...args) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---------- geofeed label lookup ----------
-let geoExact = new Map(); // "104.28.20.1" -> {cc, city}
-let geoPrefix24 = new Map(); // "104.28.20" -> {cc, city}
+// ---------------------------------------------------------------- geo feed
+// Feed rows look like: 104.28.20.0/32,CN,CN-44,Shenzhen,
+// We index exact IPs and /24 prefixes.
+const geoExact = new Map();
+const geo24 = new Map();
 
-function parseGeoCsv(text) {
-  const exact = new Map();
-  const p24 = new Map();
+async function loadGeoFeed() {
+  const res = await fetch(GEO_FEED_URL);
+  if (!res.ok) throw new Error(`geo feed HTTP ${res.status}`);
+  const text = await res.text();
   for (const line of text.split('\n')) {
-    const parts = line.trim().split(',');
+    const parts = line.split(',');
     if (parts.length < 2) continue;
-    const prefix = parts[0].trim();
-    const cc = (parts[1] || '').trim().toUpperCase();
+    const cidr = parts[0].trim();
+    const cc = parts[1].trim().toUpperCase();
     const city = (parts[3] || '').trim();
-    if (!cc || !prefix.includes('/')) continue;
-    const [ip, len] = prefix.split('/');
-    if (len === '32') exact.set(ip, { cc, city });
-    else if (len === '24') p24.set(ip.split('.').slice(0, 3).join('.'), { cc, city });
-    else if (!exact.has(ip)) exact.set(ip, { cc, city });
+    if (!cidr || !cc) continue;
+    const [ip, bits] = cidr.split('/');
+    if (bits === '32' || bits === undefined) geoExact.set(ip, { cc, city });
+    else if (bits === '24') geo24.set(ip.split('.').slice(0, 3).join('.'), { cc, city });
   }
-  return { exact, p24 };
+  state.geoEntries = geoExact.size + geo24.size;
+  log(`geo feed loaded: ${geoExact.size} exact, ${geo24.size} /24 entries`);
 }
 
 function lookupLabel(ip) {
-  if (!ip) return null;
   if (geoExact.has(ip)) return geoExact.get(ip);
-  const p = ip.split('.').slice(0, 3).join('.');
-  if (geoPrefix24.has(p)) return geoPrefix24.get(p);
-  return null;
+  const p24 = ip.split('.').slice(0, 3).join('.');
+  return geo24.get(p24) || null;
 }
 
-function fetchGeo() {
-  return new Promise((resolve) => {
-    const req = httpsGet(GEO_URL, (err, body) => {
-      if (err) {
-        log('geo feed fetch failed:', err.message);
-        resolve(false);
-        return;
-      }
-      const { exact, p24 } = parseGeoCsv(body);
-      geoExact = exact;
-      geoPrefix24 = p24;
-      state.geoEntries = exact.size + p24.size;
-      log(`geo feed loaded: ${exact.size} exact, ${p24.size} /24 entries`);
-      resolve(true);
-    });
-    req.setTimeout(15000, () => req.destroy(new Error('geo timeout')));
-  });
-}
-
-function httpsGet(url, cb) {
-  const https = require('https');
-  return https
-    .get(url, { headers: { 'User-Agent': 'warp-draw/1.0' } }, (res) => {
-      let body = '';
-      res.on('data', (c) => (body += c));
-      res.on('end', () => cb(null, body));
-    })
-    .on('error', (e) => cb(e));
-}
-
-// ---------- minimal SOCKS5 client ----------
-function socks5Connect(destHost, destPort, timeoutMs = 10000) {
+// ------------------------------------------------------------ socks5 client
+function socks5Connect(socksPort, dstHost, dstPort, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
-    const sock = net.connect(SOCKS_PORT, SOCKS_HOST);
-    let stage = 0;
-    let buf = Buffer.alloc(0);
+    const sock = net.connect(socksPort, SOCKS_HOST);
     const timer = setTimeout(() => {
       sock.destroy();
       reject(new Error('socks5 timeout'));
     }, timeoutMs);
-    const fail = (e) => {
+    let stage = 0;
+    let buf = Buffer.alloc(0);
+    sock.on('error', (e) => {
       clearTimeout(timer);
-      sock.destroy();
       reject(e);
-    };
-    sock.on('error', fail);
+    });
     sock.on('connect', () => {
-      sock.write(Buffer.from([0x05, 0x01, 0x00])); // ver, 1 method, no-auth
+      sock.write(Buffer.from([0x05, 0x01, 0x00])); // no-auth
     });
     sock.on('data', (chunk) => {
       buf = Buffer.concat([buf, chunk]);
       if (stage === 0) {
         if (buf.length < 2) return;
-        if (buf[0] !== 0x05 || buf[1] !== 0x00) return fail(new Error('socks5 auth rejected'));
+        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
+          clearTimeout(timer);
+          sock.destroy();
+          return reject(new Error('socks5 auth rejected'));
+        }
         buf = buf.subarray(2);
         stage = 1;
-        // CONNECT request, domain address type (resolved inside tunnel)
-        const hostBuf = Buffer.from(destHost, 'utf8');
+        const hostBuf = Buffer.from(dstHost, 'utf8');
         const req = Buffer.concat([
           Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
           hostBuf,
-          Buffer.from([(destPort >> 8) & 0xff, destPort & 0xff]),
+          Buffer.from([(dstPort >> 8) & 0xff, dstPort & 0xff]),
         ]);
         sock.write(req);
       } else if (stage === 1) {
         if (buf.length < 4) return;
-        if (buf[1] !== 0x00) return fail(new Error(`socks5 connect failed rep=${buf[1]}`));
+        if (buf[1] !== 0x00) {
+          clearTimeout(timer);
+          sock.destroy();
+          return reject(new Error(`socks5 connect failed rep=${buf[1]}`));
+        }
         const atyp = buf[3];
-        let need = 4;
-        if (atyp === 0x01) need += 4 + 2;
+        let need;
+        if (atyp === 0x01) need = 4 + 4 + 2;
         else if (atyp === 0x03) {
           if (buf.length < 5) return;
-          need += 1 + buf[4] + 2;
-        } else if (atyp === 0x04) need += 16 + 2;
+          need = 4 + 1 + buf[4] + 2;
+        } else if (atyp === 0x04) need = 4 + 16 + 2;
+        else {
+          clearTimeout(timer);
+          sock.destroy();
+          return reject(new Error('socks5 bad atyp'));
+        }
         if (buf.length < need) return;
         const rest = buf.subarray(need);
         clearTimeout(timer);
         sock.removeAllListeners('data');
         sock.removeAllListeners('error');
-        if (rest.length) sock.unshift(rest);
-        resolve(sock);
+        resolve({ socket: sock, rest });
       }
     });
   });
 }
 
-// ---------- exit check through the tunnel ----------
-async function checkExit() {
-  // Cloudflare trace over TLS: returns ip=, loc=, warp=
-  const raw = await socks5Connect('www.cloudflare.com', 443, 12000);
-  const secure = tls.connect({ socket: raw, servername: 'www.cloudflare.com' });
-  const body = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('trace timeout')), 12000);
-    let data = '';
-    secure.on('secureConnect', () => {
-      secure.write(
-        'GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n'
+// HTTPS GET through the tunnel SOCKS5. Returns body text.
+async function httpsGetViaSocks(socksPort, host, reqPath, timeoutMs = 12000) {
+  const tls = require('tls');
+  const { socket, rest } = await socks5Connect(socksPort, host, 443, timeoutMs);
+  return new Promise((resolve, reject) => {
+    const tlsSock = tls.connect({ socket, servername: host }, () => {
+      tlsSock.write(
+        `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: warp-draw\r\nConnection: close\r\n\r\n`
       );
     });
-    secure.on('data', (c) => (data += c));
-    secure.on('end', () => {
-      clearTimeout(timer);
-      resolve(data);
-    });
-    secure.on('error', (e) => {
+    const timer = setTimeout(() => {
+      tlsSock.destroy();
+      reject(new Error('https timeout'));
+    }, timeoutMs);
+    let data = rest && rest.length ? [rest] : [];
+    tlsSock.on('data', (c) => data.push(c));
+    tlsSock.on('error', (e) => {
       clearTimeout(timer);
       reject(e);
     });
+    tlsSock.on('end', () => {
+      clearTimeout(timer);
+      const raw = Buffer.concat(data).toString('utf8');
+      const idx = raw.indexOf('\r\n\r\n');
+      resolve(idx >= 0 ? raw.slice(idx + 4) : raw);
+    });
   });
-  const fields = {};
-  for (const line of body.split('\n')) {
-    const i = line.indexOf('=');
-    if (i > 0) fields[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-  }
-  if (!fields.ip) throw new Error('trace gave no ip');
-  return { exitIp: fields.ip, traceLoc: fields.loc || null, warp: fields.warp || null };
 }
 
-// ---------- wgcf + wireproxy management ----------
-let wireproxyProc = null;
-let currentWorkDir = null;
+// Check exit via Cloudflare trace. Use the IPv4 literal 1.1.1.1 so the
+// reported exit is IPv4, which is what the geofeed labels (CN exits are
+// IPv4 /32s). Falls back to www.cloudflare.com.
+async function checkExit(socksPort, timeoutMs = 12000) {
+  let body;
+  try {
+    body = await httpsGetViaSocks(socksPort, '1.1.1.1', '/cdn-cgi/trace', timeoutMs);
+  } catch (_) {
+    body = await httpsGetViaSocks(socksPort, 'www.cloudflare.com', '/cdn-cgi/trace', timeoutMs);
+  }
+  const kv = {};
+  for (const line of body.split('\n')) {
+    const i = line.indexOf('=');
+    if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  if (!kv.ip) throw new Error('trace missing ip');
+  return { exitIp: kv.ip, traceLoc: (kv.loc || '').toUpperCase(), warp: kv.warp || '' };
+}
 
-function run(cmd, args, cwd, timeoutMs = 40000) {
+async function waitForExit(socksPort, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      return await checkExit(socksPort, Math.min(8000, deadline - Date.now()));
+    } catch (e) {
+      lastErr = e;
+      await sleep(1500);
+    }
+  }
+  throw lastErr || new Error('exit check timeout');
+}
+
+// ------------------------------------------------------------------- wgcf
+function run(cmd, args, cwd, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { cwd, timeout: timeoutMs }, (err, stdout, stderr) => {
       if (err) {
-        const firstLine = (stderr || stdout || '').split('\n').find((l) => l.trim()) || '';
-        err.message = `${cmd} ${args.join(' ')} failed: ${firstLine.slice(0, 200)}`;
+        err.message += `\nstdout: ${stdout}\nstderr: ${stderr}`;
         reject(err);
-      } else resolve(stdout);
+      } else resolve({ stdout, stderr });
     });
   });
 }
 
 async function registerAccount(workDir) {
-  await run('wgcf', ['register', '--accept-tos'], workDir);
-  await run('wgcf', ['generate'], workDir);
+  await run(WGCF_BIN, ['register', '--accept-tos'], workDir);
+  await run(WGCF_BIN, ['generate'], workDir);
   const profile = fs.readFileSync(path.join(workDir, 'wgcf-profile.conf'), 'utf8');
   const account = fs.readFileSync(path.join(workDir, 'wgcf-account.toml'), 'utf8');
   return { profile, account };
 }
 
-// WARP WireGuard ingress is 162.159.193.0/24, UDP 2408 with fallbacks
-// 500/1701/4500. Some hosts filter specific UDP ports, so rotate endpoints
-// within one account before giving up on it.
+// WARP WireGuard ingress: engage.cloudflareclient.com / 162.159.193.0/24,
+// UDP 2408 with fallbacks 500/1701/4500. Hostname endpoints are tried
+// first (proven to work); bare IPs after. Rotation stays within one
+// account because registration is the rate-limited step.
 function endpointCandidates() {
-  const list = ['engage.cloudflareclient.com:2408'];
-  const ports = [2408, 500, 1701, 4500];
+  const list = [
+    'engage.cloudflareclient.com:2408',
+    'engage.cloudflareclient.com:500',
+    'engage.cloudflareclient.com:1701',
+    'engage.cloudflareclient.com:4500',
+  ];
   const ips = [];
-  for (let i = 1; i <= 10; i++) ips.push(`162.159.193.${i}`);
-  // shuffle IPs, then pair each port round with a different IP
+  for (let i = 1; i <= 8; i++) ips.push(`162.159.193.${i}`);
   for (let i = ips.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [ips[i], ips[j]] = [ips[j], ips[i]];
   }
-  ports.forEach((port, idx) => {
-    list.push(`${ips[idx % ips.length]}:${port}`);
-    list.push(`${ips[(idx + 4) % ips.length]}:${port}`);
-  });
+  for (const ip of ips.slice(0, 4)) list.push(`${ip}:2408`);
   return list;
 }
 
-function toWireproxyConfig(profile, endpoint) {
+function toWireproxyConfig(profile, endpoint, socksPort) {
   let conf = profile.trim() + '\n';
-  if (endpoint) {
-    conf = conf.replace(/^Endpoint\s*=.*$/m, `Endpoint = ${endpoint}`);
-  }
+  if (endpoint) conf = conf.replace(/^Endpoint\s*=.*$/m, `Endpoint = ${endpoint}`);
   if (!/PersistentKeepalive/i.test(conf)) {
     conf = conf.replace(/(\[Peer\][\s\S]*?)(\n\[|$)/, (m, peer, tail) =>
       peer.trimEnd() + '\nPersistentKeepalive = 25\n' + (tail === '\n[' ? '\n[' : '')
     );
   }
-  conf += `\n[Socks5]\nBindAddress = ${SOCKS_HOST}:${SOCKS_PORT}\n`;
+  conf += `\n[Socks5]\nBindAddress = ${SOCKS_HOST}:${socksPort}\n`;
   return conf;
 }
 
-function startWireproxy(workDir, profile, endpoint) {
-  const confPath = path.join(workDir, 'wireproxy.conf');
-  fs.writeFileSync(confPath, toWireproxyConfig(profile, endpoint));
-  const proc = spawn('wireproxy', ['-c', confPath], { stdio: ['ignore', 'pipe', 'pipe'] });
-  proc.stdout.on('data', (d) => process.stdout.write(`[wireproxy] ${d}`));
-  proc.stderr.on('data', (d) => process.stderr.write(`[wireproxy] ${d}`));
-  wireproxyProc = proc;
+let mainProc = null;
+let testProc = null;
+
+function spawnWireproxy(workDir, profile, endpoint, socksPort) {
+  const confPath = path.join(workDir, `wireproxy-${socksPort}.conf`);
+  fs.writeFileSync(confPath, toWireproxyConfig(profile, endpoint, socksPort));
+  const proc = spawn(WIREPROXY_BIN, ['-c', confPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+  proc.stdout.on('data', (d) => process.stdout.write(`[wireproxy:${socksPort}] ${d}`));
+  proc.stderr.on('data', (d) => process.stderr.write(`[wireproxy:${socksPort}] ${d}`));
+  proc.on('error', (e) => log(`wireproxy spawn error: ${e.message}`));
   return proc;
 }
 
-function stopWireproxy() {
-  if (wireproxyProc && !wireproxyProc.killed) {
-    wireproxyProc.kill('SIGTERM');
+function killProc(proc) {
+  if (proc && !proc.killed) {
+    try { proc.kill('SIGTERM'); } catch (_) {}
   }
-  wireproxyProc = null;
 }
 
-async function waitForExit(deadlineMs = 30000) {
-  const start = Date.now();
-  let lastErr = null;
-  while (Date.now() - start < deadlineMs) {
-    try {
-      return await checkExit();
-    } catch (e) {
-      lastErr = e;
-      await sleep(2000);
-    }
-  }
-  throw lastErr || new Error('exit check failed');
-}
-
-// ---------- draw loop ----------
-async function drawOnce() {
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'draw-'));
-  currentWorkDir = workDir;
+// Promote a proven profile+endpoint to the main SOCKS port so the VLESS
+// node egresses through the latest good draw.
+async function promoteToMain(workDir, profile, endpoint) {
+  killProc(mainProc);
+  await sleep(300);
+  mainProc = spawnWireproxy(workDir, profile, endpoint, MAIN_SOCKS_PORT);
+  // Best-effort verify; the test instance just proved this config works.
   try {
-    const { profile, account } = await registerAccount(workDir);
-    // Try endpoints within this account; registration is the rate-limited
-    // step, endpoint rotation is cheap.
-    let exitInfo = null;
-    let usedEndpoint = null;
-    let lastErr = null;
-    for (const endpoint of endpointCandidates()) {
-      startWireproxy(workDir, profile, endpoint);
-      try {
-        exitInfo = await waitForExit(12000);
-        usedEndpoint = endpoint;
-        break;
-      } catch (e) {
-        lastErr = e;
-        log(`endpoint ${endpoint} failed: ${e.message}`);
-        stopWireproxy();
-        await sleep(500);
-      }
-    }
-    if (!exitInfo) {
-      throw new Error(`all endpoints failed (last: ${lastErr && lastErr.message})`);
-    }
-    const { exitIp, traceLoc, warp } = exitInfo;
-    const label = lookupLabel(exitIp);
-    const cc = label ? label.cc : traceLoc;
-    const city = label ? label.city : '';
-    state.draws += 1;
-    const rec = {
-      time: new Date().toISOString(),
-      n: state.draws,
-      exitIp,
-      cc,
-      city,
-      traceLoc,
-      warp,
-      endpoint: usedEndpoint,
-    };
-    state.lastResults.push(rec);
-    if (state.lastResults.length > 50) state.lastResults.shift();
-    state.currentExit = rec;
-    log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} warp=${warp} via ${usedEndpoint}`);
-    if (cc && RARE.has(cc)) {
-      state.phase = 'hit';
-      state.hit = { ...rec, accountToml: account, profileConf: profile };
-      log('★★★ HIT ★★★', JSON.stringify({ exitIp, cc, city, endpoint: usedEndpoint }));
-      log('--- winning wgcf-account.toml ---\n' + account);
-      log('--- winning wgcf-profile.conf ---\n' + profile);
-      log('--- end winning config (save this; container FS is ephemeral) ---');
-      superviseHit(workDir, profile, usedEndpoint);
-      return true;
-    }
-    stopWireproxy();
-    await sleep(500);
-    fs.rmSync(workDir, { recursive: true, force: true });
-    return false;
+    const info = await waitForExit(MAIN_SOCKS_PORT, 15000);
+    log(`main tunnel up: exit ${info.exitIp} loc=${info.traceLoc} via ${endpoint}`);
+    return info;
   } catch (e) {
-    state.lastError = `${new Date().toISOString()} ${e.message}`;
-    log('draw error:', e.message);
-    stopWireproxy();
-    fs.rmSync(workDir, { recursive: true, force: true });
-    throw e;
+    log(`main tunnel verify failed: ${e.message}`);
+    return null;
   }
 }
 
 function superviseHit(workDir, profile, endpoint) {
-  // Keep the winning tunnel up; restart wireproxy if it dies, and watch
-  // for exit drift every 5 minutes.
-  const proc = wireproxyProc;
+  const proc = mainProc;
   if (proc) {
     proc.on('exit', (code) => {
       if (state.phase !== 'hit') return;
-      log(`wireproxy exited (code ${code}) after hit; restarting with winning config`);
-      setTimeout(() => {
-        if (state.phase === 'hit') {
-          startWireproxy(workDir, profile, endpoint);
-          superviseHit(workDir, profile, endpoint);
-        }
+      log(`main wireproxy exited (code ${code}) after hit; restarting winning config`);
+      setTimeout(async () => {
+        if (state.phase !== 'hit') return;
+        await promoteToMain(workDir, profile, endpoint);
+        superviseHit(workDir, profile, endpoint);
       }, 3000);
     });
   }
+  // Drift check every 5 minutes.
   const driftTimer = setInterval(async () => {
     if (state.phase !== 'hit') {
       clearInterval(driftTimer);
       return;
     }
     try {
-      const { exitIp, traceLoc } = await checkExit();
+      const { exitIp, traceLoc } = await checkExit(MAIN_SOCKS_PORT);
       const label = lookupLabel(exitIp);
       const cc = label ? label.cc : traceLoc;
-      state.currentExit = { time: new Date().toISOString(), exitIp, cc, city: label?.city || '', traceLoc };
-      if (exitIp !== state.hit.exitIp) {
-        log(`exit drift: was ${state.hit.exitIp} (${state.hit.cc}), now ${exitIp} (${cc})`);
-        if (!RARE.has(cc) && AUTO_REDRAW) {
-          log('AUTO_REDRAW on: resuming draws');
-          clearInterval(driftTimer);
-          state.phase = 'drawing';
-          state.hit = null;
-          stopWireproxy();
-          drawLoop();
-        }
+      log(`hit drift check: exit ${exitIp} label=${cc || '?'}`);
+      if (AUTO_REDRAW && !(cc && RARE.has(cc))) {
+        log('exit drifted out of rare list; resuming draws (AUTO_REDRAW=1)');
+        state.phase = 'drawing';
+        state.hit = null;
+        clearInterval(driftTimer);
+        drawLoop();
       }
     } catch (e) {
-      log('drift check failed:', e.message);
+      log(`hit drift check failed: ${e.message}`);
     }
   }, 5 * 60 * 1000);
 }
 
-async function drawLoop() {
+// -------------------------------------------------------------- draw loop
+async function drawOnce(workDir) {
   state.phase = 'drawing';
-  while (state.phase === 'drawing') {
+  let profile, account;
+  try {
+    ({ profile, account } = await registerAccount(workDir));
+  } catch (e) {
+    state.lastError = `${new Date().toISOString()} register failed: ${e.message.split('\n')[0]}`;
+    log(`register failed: ${e.message}`);
+    return 'register-failed';
+  }
+  let exitInfo = null;
+  let usedEndpoint = null;
+  let lastErr = null;
+  for (const endpoint of endpointCandidates()) {
+    killProc(testProc);
+    await sleep(300);
+    testProc = spawnWireproxy(workDir, profile, endpoint, TEST_SOCKS_PORT);
     try {
-      const hit = await drawOnce();
-      if (hit) return;
-      await sleep(DRAW_INTERVAL_MS);
+      exitInfo = await waitForExit(TEST_SOCKS_PORT, 15000);
+      usedEndpoint = endpoint;
+      break;
     } catch (e) {
-      // Registration failures are usually rate limits: back off.
-      state.phase = 'backoff';
-      log('backing off 60s');
-      await sleep(60000);
-      if (state.phase === 'backoff') state.phase = 'drawing';
+      lastErr = e;
+      log(`endpoint ${endpoint} failed: ${e.message}`);
     }
   }
+  killProc(testProc);
+  testProc = null;
+  if (!exitInfo) {
+    state.lastError = `${new Date().toISOString()} all endpoints failed (last: ${lastErr && lastErr.message})`;
+    log(state.lastError);
+    return 'endpoints-failed';
+  }
+  const { exitIp, traceLoc, warp } = exitInfo;
+  const label = lookupLabel(exitIp);
+  const cc = label ? label.cc : traceLoc;
+  const city = label ? label.city : '';
+  state.draws += 1;
+  const rec = {
+    time: new Date().toISOString(),
+    n: state.draws,
+    exitIp,
+    cc,
+    city,
+    traceLoc,
+    warp,
+    endpoint: usedEndpoint,
+  };
+  state.lastResults.push(rec);
+  if (state.lastResults.length > 50) state.lastResults.shift();
+  state.currentExit = rec;
+  log(`draw #${rec.n}: exit ${exitIp} label=${cc || '?'} ${city} traceLoc=${traceLoc} warp=${warp} via ${usedEndpoint}`);
+  await promoteToMain(workDir, profile, usedEndpoint);
+  if (cc && RARE.has(cc)) {
+    state.phase = 'hit';
+    state.hit = { ...rec, accountToml: account, profileConf: profile };
+    log('★★★ HIT ★★★', JSON.stringify({ exitIp, cc, city, endpoint: usedEndpoint }));
+    log('--- winning wgcf-account.toml ---\n' + account);
+    log('--- winning wgcf-profile.conf ---\n' + profile);
+    log('--- end winning config (save this; container FS is ephemeral) ---');
+    superviseHit(workDir, profile, usedEndpoint);
+    return 'hit';
+  }
+  return 'ok';
 }
 
-// ---------- HTTP + VLESS ----------
+async function drawLoop() {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-draw-'));
+  while (state.phase !== 'hit') {
+    const result = await drawOnce(workDir).catch((e) => {
+      state.lastError = `${new Date().toISOString()} ${e.message}`;
+      log(`draw error: ${e.message}`);
+      return 'error';
+    });
+    if (result === 'hit') break;
+    // Handshake/registration rate limiting is per source IP and this
+    // container may share an egress IP, so keep the cadence gentle.
+    const wait =
+      result === 'ok' ? DRAW_INTERVAL_MS :
+      result === 'register-failed' ? 120000 :
+      180000;
+    state.phase = result === 'ok' ? 'drawing' : 'backoff';
+    log(`next draw in ${Math.round(wait / 1000)}s`);
+    await sleep(wait);
+  }
+}
+
+// ------------------------------------------------------------------- VLESS
 function uuidToBytes(uuid) {
-  const hex = uuid.replace(/-/g, '');
-  if (!/^[0-9a-fA-F]{32}$/.test(hex)) return null;
-  return Buffer.from(hex, 'hex');
+  return Buffer.from(uuid.replace(/-/g, ''), 'hex');
 }
 const UUID_BYTES = uuidToBytes(UUID);
-if (!UUID_BYTES) log('WARNING: UUID env var missing/invalid; /ws will reject everyone');
 
-function parseVlessHeader(buf) {
-  if (buf.length < 18) return null;
-  const version = buf[0];
-  if (!UUID_BYTES || !buf.subarray(1, 17).equals(UUID_BYTES)) throw new Error('bad uuid');
-  let off = 18 + buf[17];
-  if (buf.length < off + 4) return null;
-  const command = buf[off];
-  off += 1;
-  if (command !== 1) throw new Error('only TCP supported');
-  const port = buf.readUInt16BE(off);
-  off += 2;
-  const addrType = buf[off];
-  off += 1;
+async function handleVless(ws, firstChunk) {
+  // VLESS header: ver(1) uuid(16) addonLen(1) addon cmd(1) port(2) atyp(1) addr
+  let buf = firstChunk;
+  const needMore = () => new Promise((resolve) => {
+    const onMsg = (data) => { ws.off('message', onMsg); resolve(Buffer.from(data)); };
+    ws.on('message', onMsg);
+  });
+  while (buf.length < 18) buf = Buffer.concat([buf, await needMore()]);
+  if (buf[0] !== 0) throw new Error('bad vless version');
+  if (!buf.subarray(1, 17).equals(UUID_BYTES)) throw new Error('bad uuid');
+  const addonLen = buf[17];
+  while (buf.length < 18 + addonLen + 4) buf = Buffer.concat([buf, await needMore()]);
+  let off = 18 + addonLen;
+  const cmd = buf[off]; off += 1;
+  if (cmd !== 1) throw new Error(`unsupported cmd ${cmd}`); // TCP only
+  const port = buf.readUInt16BE(off); off += 2;
+  const atyp = buf[off]; off += 1;
   let host;
-  if (addrType === 1) {
-    if (buf.length < off + 4) return null;
-    host = Array.from(buf.subarray(off, off + 4)).join('.');
-    off += 4;
-  } else if (addrType === 2) {
-    if (buf.length < off + 1) return null;
-    const len = buf[off];
-    if (buf.length < off + 1 + len) return null;
-    host = buf.subarray(off + 1, off + 1 + len).toString('utf8');
-    off += 1 + len;
-  } else if (addrType === 3) {
-    if (buf.length < off + 16) return null;
+  if (atyp === 1) {
+    while (buf.length < off + 4) buf = Buffer.concat([buf, await needMore()]);
+    host = [...buf.subarray(off, off + 4)].join('.'); off += 4;
+  } else if (atyp === 2) {
+    while (buf.length < off + 1) buf = Buffer.concat([buf, await needMore()]);
+    const len = buf[off]; off += 1;
+    while (buf.length < off + len) buf = Buffer.concat([buf, await needMore()]);
+    host = buf.subarray(off, off + len).toString('utf8'); off += len;
+  } else if (atyp === 3) {
+    while (buf.length < off + 16) buf = Buffer.concat([buf, await needMore()]);
     const parts = [];
     for (let i = 0; i < 16; i += 2) parts.push(buf.readUInt16BE(off + i).toString(16));
-    host = parts.join(':');
-    off += 16;
+    host = parts.join(':'); off += 16;
   } else {
-    throw new Error('bad address type');
+    throw new Error(`bad atyp ${atyp}`);
   }
-  return { version, host, port, payloadOffset: off };
+  const payload = buf.subarray(off);
+
+  const { socket, rest } = await socks5Connect(MAIN_SOCKS_PORT, host, port, 15000);
+  ws.send(Buffer.from([0, 0])); // VLESS response header
+  if (rest && rest.length) ws.send(rest);
+  if (payload.length) socket.write(payload);
+
+  ws.on('message', (data) => {
+    if (!socket.destroyed) socket.write(Buffer.from(data));
+  });
+  socket.on('data', (data) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(data);
+  });
+  const cleanup = () => {
+    try { socket.destroy(); } catch (_) {}
+    try { ws.close(); } catch (_) {}
+  };
+  ws.on('close', cleanup);
+  ws.on('error', cleanup);
+  socket.on('close', cleanup);
+  socket.on('error', cleanup);
+}
+
+// -------------------------------------------------------------------- HTTP
+function vlessLink(host) {
+  const params = new URLSearchParams({
+    encryption: 'none',
+    security: 'tls',
+    sni: host,
+    type: 'ws',
+    host,
+    path: '/ws',
+  });
+  return `vless://${UUID}@${host}:443?${params.toString()}#${encodeURIComponent(REMARK)}`;
 }
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
-  const tokenOk = SUB_TOKEN && url.searchParams.get('token') === SUB_TOKEN;
+  const host = (req.headers.host || '').split(':')[0];
   if (url.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('ok');
-    return;
-  }
-  if (url.pathname === '/sub') {
-    if (SUB_TOKEN && !tokenOk) {
+  } else if (url.pathname === '/sub') {
+    if (SUB_TOKEN && url.searchParams.get('token') !== SUB_TOKEN) {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
-      res.end('forbidden');
-      return;
+      return res.end('forbidden');
     }
-    const host = (req.headers.host || '').split(':')[0];
-    const link =
-      `vless://${UUID}@${host}:443?encryption=none&security=tls&sni=${host}` +
-      `&type=ws&host=${host}&path=${encodeURIComponent('/ws')}#${encodeURIComponent(REMARK)}`;
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end(Buffer.from(link, 'utf8').toString('base64'));
-    return;
-  }
-  if (url.pathname === '/status') {
-    if (!tokenOk) {
-      res.writeHead(403, { 'Content-Type': 'text/plain' });
-      res.end('forbidden');
-      return;
+    const body = Buffer.from(vlessLink(host) + '\n', 'utf8').toString('base64');
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(body);
+  } else if (url.pathname === '/status') {
+    if (SUB_TOKEN && url.searchParams.get('token') !== SUB_TOKEN) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'forbidden' }));
     }
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(state, null, 2));
-    return;
+  } else {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('not found');
   }
-  res.writeHead(404, { 'Content-Type': 'text/plain' });
-  res.end('not found');
 });
 
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocket.Server({ noServer: true });
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname !== '/ws') {
@@ -518,75 +550,21 @@ server.on('upgrade', (req, socket, head) => {
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
-    let early = null;
-    const proto = req.headers['sec-websocket-protocol'];
-    if (proto) {
-      try {
-        early = Buffer.from(proto.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-      } catch (e) {}
-    }
-    handleVless(ws, early);
+    ws.once('message', (data) => {
+      handleVless(ws, Buffer.from(data)).catch((e) => {
+        log(`vless error: ${e.message}`);
+        try { ws.close(); } catch (_) {}
+      });
+    });
   });
 });
 
-function handleVless(ws, earlyData) {
-  let buffer = Buffer.alloc(0);
-  let tcp = null;
-  let headerDone = false;
-  let closed = false;
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    try { ws.close(); } catch (e) {}
-    if (tcp) tcp.destroy();
-  };
-  const onData = async (chunk) => {
-    if (headerDone) {
-      if (tcp && tcp.writable) tcp.write(chunk);
-      return;
-    }
-    buffer = Buffer.concat([buffer, chunk]);
-    let parsed;
-    try {
-      parsed = parseVlessHeader(buffer);
-    } catch (e) {
-      cleanup();
-      return;
-    }
-    if (!parsed) return;
-    headerDone = true;
-    const rest = buffer.subarray(parsed.payloadOffset);
-    buffer = Buffer.alloc(0);
-    try {
-      // Outbound always via the WARP tunnel; fail closed if it is down so
-      // the exit is never the container's own datacenter IP.
-      tcp = await socks5Connect(parsed.host, parsed.port, 15000);
-    } catch (e) {
-      cleanup();
-      return;
-    }
-    if (ws.readyState === ws.OPEN) ws.send(Buffer.from([parsed.version, 0]));
-    if (rest.length && tcp.writable) tcp.write(rest);
-    tcp.on('data', (data) => {
-      if (ws.readyState === ws.OPEN) ws.send(data);
-    });
-    tcp.on('error', cleanup);
-    tcp.on('close', cleanup);
-  };
-  ws.on('message', onData);
-  ws.on('close', cleanup);
-  ws.on('error', cleanup);
-  if (earlyData && earlyData.length) onData(earlyData);
-}
-
-process.on('SIGTERM', () => {
-  stopWireproxy();
-  process.exit(0);
-});
-
 server.listen(PORT, async () => {
-  log(`listening on ${PORT}, remark=${REMARK}, rare=${[...RARE].join(',')}`);
-  await fetchGeo();
-  setInterval(fetchGeo, 6 * 60 * 60 * 1000);
-  drawLoop();
+  log(`listening on ${PORT}, remark=${REMARK}, rare=${[...RARE].join(',')}, drawInterval=${DRAW_INTERVAL_MS}ms`);
+  try {
+    await loadGeoFeed();
+  } catch (e) {
+    log(`geo feed load failed: ${e.message} (labels will fall back to trace loc)`);
+  }
+  drawLoop().catch((e) => log(`draw loop crashed: ${e.message}`));
 });
