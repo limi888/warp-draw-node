@@ -1,0 +1,6 @@
+node_modules/
+bin/
+*.log
+*.pid
+.test-env
+.deploy-env

@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Web app with a WebSocket endpoint, a subscription endpoint and a background worker","engines":{"node":">=18"},"main":"app.js","name":"warp-draw-node","private":true,"scripts":{"start":"node app.js"},"version":"1.0.0"}
