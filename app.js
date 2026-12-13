@@ -612,6 +612,15 @@ server.on('upgrade', (req, socket, head) => {
 
 server.listen(PORT, async () => {
   log(`listening on ${PORT}, remark=${REMARK}, rare=${[...RARE].join(',')}, drawInterval=${DRAW_INTERVAL_MS}ms`);
+  // Keepalive self-ping for platforms that sleep idle free services
+  // (e.g. Render spins down after 15 min without inbound traffic).
+  // Set PUBLIC_URL to this service's public https URL to enable.
+  const publicUrl = process.env.PUBLIC_URL;
+  if (publicUrl) {
+    const ping = () => fetch(publicUrl).catch(() => {});
+    setInterval(ping, 10 * 60 * 1000);
+    log(`keepalive self-ping every 10m: ${publicUrl}`);
+  }
   try {
     await loadGeoFeed();
   } catch (e) {
