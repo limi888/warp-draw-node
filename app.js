@@ -354,8 +354,30 @@ function endpointCandidates() {
   ]);
 }
 
+// wgcf writes Address/AllowedIPs as repeated lines (one per family).
+// wireproxy's ini parser reads only the FIRST occurrence of a key, so
+// the IPv6 Address and ::/0 AllowedIPs were silently dropped and the
+// tunnel was IPv4-only -- IPv6 exit checks timed out at every station.
+// Merge repeated Address/AllowedIPs/DNS lines into one comma line.
+function mergeRepeatedKeys(conf) {
+  for (const key of ['Address', 'AllowedIPs', 'DNS']) {
+    const re = new RegExp(`^${key}\\s*=\\s*(.+)$`, 'gm');
+    const values = [];
+    let m;
+    while ((m = re.exec(conf)) !== null) values.push(m[1].trim());
+    if (values.length > 1) {
+      let first = true;
+      conf = conf.replace(re, () => {
+        if (first) { first = false; return `${key} = ${values.join(', ')}`; }
+        return '';
+      });
+    }
+  }
+  return conf.replace(/\n{3,}/g, '\n\n');
+}
+
 function toWireproxyConfig(profile, endpoint, socksPort) {
-  let conf = profile.trim() + '\n';
+  let conf = mergeRepeatedKeys(profile.trim()) + '\n';
   if (endpoint) conf = conf.replace(/^Endpoint\s*=.*$/m, `Endpoint = ${endpoint}`);
   // Lower MTU: with the default 1280, small packets (handshakes, trace
   // checks) pass but larger TLS flights stall on this UDP path, which
